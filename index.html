@@ -519,7 +519,8 @@ async function fetchNWS(lat,lon){
 
 async function fetchVC(lat,lon,key){
   if(!key)return{error:'No API key'};
-  const r=await fetch(`https://weather.visualcrossing.com/VisualCrossingWebServices/rest/services/timeline/${lat},${lon}?unitGroup=us&key=${key}&contentType=json&include=hours,days,current`);
+  // datetimeEpoch is only guaranteed when asked for by name.
+  const r=await fetch(`https://weather.visualcrossing.com/VisualCrossingWebServices/rest/services/timeline/${lat},${lon}?unitGroup=us&key=${key}&contentType=json&include=hours,days,current&elements=datetime,datetimeEpoch,temp,tempmax,tempmin,precipprob,conditions`);
   if(!r.ok)return{error:'Invalid key or limit reached'};
   const d=await r.json();
   const cur=d.currentConditions;
