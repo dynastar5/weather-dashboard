@@ -12,6 +12,11 @@ h1{font-size:1.3rem;font-weight:600;margin-bottom:3px}
 .sub{font-size:.75rem;color:#6b7280;margin-bottom:1.2rem}
 .row{display:flex;gap:8px;margin-bottom:1rem}
 input[type=text]{flex:1;background:#1c1f2e;border:1px solid #2d3148;border-radius:8px;padding:9px 14px;color:#e8eaf0;font-size:16px;outline:none}
+.search{position:relative;flex:1;display:flex}
+.suggest{position:absolute;top:calc(100% + 4px);left:0;right:0;background:#1c1f2e;border:1px solid #2d3148;border-radius:8px;overflow:hidden;z-index:10;list-style:none}
+.suggest li{padding:10px 14px;font-size:.85rem;color:#e8eaf0;cursor:pointer}
+.suggest li:hover,.suggest li.active{background:#252840}
+.search-msg{font-size:.8rem;color:#ef4444;margin:-.5rem 0 1rem}
 .btn{background:#4f6ef7;color:#fff;border:none;border-radius:8px;padding:9px 20px;font-weight:500;cursor:pointer;font-size:.85rem;white-space:nowrap}
 .btn:disabled{background:#2d3148;color:#6b7280;cursor:default}
 .card-box{background:#1c1f2e;border:1px solid #2d3148;border-radius:10px;padding:1rem;margin-bottom:1rem}
@@ -100,9 +105,14 @@ td.day-cell{text-align:left}
 <p class="sub">Compare Open-Meteo · NOAA GFS · NWS · Visual Crossing · Tomorrow.io · Windy</p>
 
 <div class="row">
-  <input type="text" id="cityIn" value="New York, NY" placeholder="City, e.g. New York, NY">
+  <div class="search">
+    <input type="text" id="cityIn" value="New York, NY" placeholder="City or US zip code" aria-label="City or US zip code" autocomplete="off" role="combobox" aria-expanded="false" aria-controls="suggest" aria-autocomplete="list">
+    <ul class="suggest" id="suggest" role="listbox" hidden></ul>
+  </div>
   <button class="btn" id="fetchBtn" onclick="fetchAll()">Get Forecast</button>
 </div>
+
+<div class="search-msg" id="searchMsg" role="alert" hidden></div>
 
 <div class="card-box">
   <div class="section-label"><button class="key-toggle" onclick="toggleKeys()"><span class="arrow" id="keyArrow">▶</span> API Keys <span id="keyStatus" style="font-weight:400;text-transform:none;letter-spacing:0;color:#4b5563"></span></button></div>
@@ -160,7 +170,7 @@ td.day-cell{text-align:left}
   <div id="tableWrap"></div>
 </div>
 
-<div class="status" id="status">Enter a city and click Get Forecast</div>
+<div class="status" id="status">Enter a city or zip code and click Get Forecast</div>
 
 <script>
 /* ── Sources (HRRR excluded from main grid) ── */
@@ -177,6 +187,26 @@ let enabled=new Set(SOURCES.map(s=>s.id));
 let chartType='temp',horizon=24,chartInst=null,allData={};
 let hrrrData=null,hrrrChartType='temp',hrrrChartInst=null;
 let saveTimeout=null;
+let picked=null; // place chosen from the suggestions: {text,lat,lon,name}
+let locTz;       // time zone of the place being shown, e.g. America/Denver
+
+/* ── Time helpers ──
+   Every source's hourly points carry ts (epoch ms), so they can be lined up by
+   actual time. Dates and labels use the forecast location's time zone. */
+const HOUR=3600000;
+const hourKey=ts=>Math.floor(ts/HOUR);
+const fromNow=hourly=>hourly.filter(h=>hourKey(h.ts)>=hourKey(Date.now()));
+const localDate=(ts,tz)=>new Date(ts).toLocaleDateString('en-CA',{timeZone:tz,year:'numeric',month:'2-digit',day:'2-digit'});
+function dailyFromHourly(hourly,tz){
+  const days={};
+  hourly.forEach(h=>{
+    if(h.temp===null||h.temp===undefined)return;
+    const date=localDate(h.ts,tz);
+    const d=days[date]||(days[date]={date,hi:h.temp,lo:h.temp,hours:0});
+    d.hi=Math.max(d.hi,h.temp);d.lo=Math.min(d.lo,h.temp);d.hours++;
+  });
+  return Object.values(days);
+}
 
 /* ── Built-in city coords ── */
 const CITY_DB=[
@@ -207,6 +237,7 @@ const CITY_DB=[
 ];
 
 function setStatus(m){document.getElementById('status').textContent=m;}
+function setSearchMsg(m){const el=document.getElementById('searchMsg');el.textContent=m;el.hidden=!m;}
 function setProgress(m){document.getElementById('progress').textContent=m;}
 
 /* ── Collapsible API keys ── */
@@ -232,6 +263,7 @@ function savePrefs(triggeredBy){
     try{
       const prefs={
         city:document.getElementById('cityIn').value,
+        picked,
         vc:document.getElementById('vcKey').value,
         tio:document.getElementById('tioKey').value,
         windy:document.getElementById('windyKey').value
@@ -246,6 +278,7 @@ function loadPrefs(){
   try{
     const p=JSON.parse(localStorage.getItem('wxprefs')||'{}');
     if(p.city)document.getElementById('cityIn').value=p.city;
+    if(p.picked)picked=p.picked;
     if(p.vc)document.getElementById('vcKey').value=p.vc;
     if(p.tio)document.getElementById('tioKey').value=p.tio;
     if(p.windy)document.getElementById('windyKey').value=p.windy;
@@ -299,90 +332,164 @@ function updateCard(id,data){
   }
   const t=data.current&&data.current.temp!==undefined?Math.round(data.current.temp)+'°F':'—';
   const cond=(data.current&&data.current.condition)||'';
-  const d0=data.daily&&data.daily[0];
-  const hi=d0?Math.round(d0.hi??d0.tempMax??0)+'°':'—';
-  const lo=d0?Math.round(d0.lo??d0.tempMin??0)+'°':'—';
+  const today=localDate(Date.now(),locTz);
+  const d0=(data.daily||[]).find(d=>d.date===today);
+  const hi=d0&&d0.hi!=null?Math.round(d0.hi)+'°':'—';
+  const lo=d0&&d0.lo!=null?Math.round(d0.lo)+'°':'—';
   el.className='model-card';
   el.innerHTML=`<div class="src-lbl"><span class="pip" style="background:${s.color}"></span><span style="color:${s.color}">${s.label}</span></div><div class="big-temp">${t}</div><div class="cond">${cond}</div><div class="hilo">H:${hi} / L:${lo}</div>`;
 }
 
-/* ── Geocoding ── */
-async function geocode(city){
-  const q=city.toLowerCase().trim();
-  const exact=CITY_DB.find(c=>c.names.some(n=>n===q));
-  if(exact)return{lat:exact.lat,lon:exact.lon,name:exact.name};
-  try{
-    const r=await fetch(`https://geocoding-api.open-meteo.com/v1/search?name=${encodeURIComponent(city)}&count=1&format=json`);
-    const d=await r.json();
-    if(d.results?.length)return{lat:d.results[0].latitude,lon:d.results[0].longitude,name:d.results[0].name+', '+(d.results[0].admin1||'')};
-  }catch(e){
-    console.warn('Geocoding API failed:',e.message);
-  }
-  const partial=CITY_DB.find(c=>c.names.some(n=>n.includes(q)||q.includes(n)));
-  if(partial)return{lat:partial.lat,lon:partial.lon,name:partial.name};
-  throw new Error('City not found. Try a major city name like "New York, NY".');
+/* ── Place lookup ── */
+const placeName=r=>[r.name,r.admin1,r.country_code==='US'?'':r.country].filter(Boolean).join(', ');
+
+async function searchPlaces(q,count){
+  const r=await fetch(`https://geocoding-api.open-meteo.com/v1/search?name=${encodeURIComponent(q)}&count=${count}&format=json`);
+  if(!r.ok)throw new Error('Place search returned '+r.status);
+  const d=await r.json();
+  return(d.results||[]).map(x=>({lat:x.latitude,lon:x.longitude,name:placeName(x),isTown:/^PPL/.test(x.feature_code||'')}));
 }
+
+// The city search matches postal codes worldwide (10520 finds a village in Spain),
+// so five digits always go to a US zip lookup instead.
+async function lookupZip(zip){
+  try{
+    const r=await fetch(`https://api.zippopotam.us/us/${zip}`);
+    if(r.ok){
+      const p=(await r.json()).places?.[0];
+      if(p)return{lat:+p.latitude,lon:+p.longitude,name:`${p['place name']}, ${p['state abbreviation']} ${zip}`};
+    }
+  }catch(e){
+    console.warn('Zip lookup failed, trying Visual Crossing:',e.message);
+  }
+  const key=document.getElementById('vcKey').value.trim();
+  const r=await fetch(`https://weather.visualcrossing.com/VisualCrossingWebServices/rest/services/timeline/${zip}/today?unitGroup=us&include=current&elements=datetime${key?'&key='+encodeURIComponent(key):''}`);
+  if(r.status===400)throw new Error(`Zip code ${zip} not found.`);
+  if(!r.ok)throw new Error('Zip code lookup is unavailable right now. Try the city name.');
+  const d=await r.json();
+  return{lat:d.latitude,lon:d.longitude,name:d.resolvedAddress};
+}
+
+async function geocode(text){
+  const zip=text.match(/^(\d{5})(?:-\d{4})?$/);
+  if(zip)return lookupZip(zip[1]);
+  if(picked&&picked.text===text)return picked;
+  const q=text.toLowerCase();
+  const exact=CITY_DB.find(c=>c.names.includes(q));
+  if(exact)return exact;
+  let places;
+  try{
+    places=await searchPlaces(text,5);
+  }catch(e){
+    throw new Error('City search is unavailable right now. Try again, or use a zip code.');
+  }
+  if(!places.length)throw new Error(`Couldn't find "${text}". Try "City, State" or a five-digit zip code.`);
+  return places.find(p=>p.isTown)||places[0];
+}
+
+/* ── Search suggestions ── */
+const cityIn=document.getElementById('cityIn'),suggestEl=document.getElementById('suggest');
+let suggestTimer=null,suggestReq=0,activeIdx=-1;
+
+function closeSuggest(){
+  clearTimeout(suggestTimer);suggestReq++;activeIdx=-1;
+  suggestEl.hidden=true;suggestEl.innerHTML='';
+  cityIn.setAttribute('aria-expanded','false');cityIn.removeAttribute('aria-activedescendant');
+}
+
+function showSuggest(places){
+  suggestEl.innerHTML='';activeIdx=-1;
+  places.forEach((p,i)=>{
+    const li=document.createElement('li');
+    li.id='suggest-'+i;li.setAttribute('role','option');li.textContent=p.name;
+    li.addEventListener('mousedown',e=>e.preventDefault()); // keep focus in the box
+    li.addEventListener('click',()=>{
+      picked={text:p.name,lat:p.lat,lon:p.lon,name:p.name};
+      cityIn.value=p.name;savePrefs('cityIn');fetchAll();
+    });
+    suggestEl.appendChild(li);
+  });
+  suggestEl.hidden=!places.length;
+  cityIn.setAttribute('aria-expanded',String(!!places.length));
+}
+
+cityIn.addEventListener('input',()=>{
+  closeSuggest();setSearchMsg('');
+  const q=cityIn.value.trim();
+  if(q.length<3||/^\d/.test(q))return;
+  const req=suggestReq;
+  suggestTimer=setTimeout(async()=>{
+    try{
+      const seen=new Set();
+      const places=(await searchPlaces(q,10)).filter(p=>p.isTown&&!seen.has(p.name)&&seen.add(p.name)).slice(0,6);
+      if(req===suggestReq)showSuggest(places);
+    }catch(e){} // suggestions are optional; Get Forecast still works
+  },250);
+});
+cityIn.addEventListener('blur',closeSuggest);
+cityIn.addEventListener('keydown',e=>{
+  const items=[...suggestEl.children];
+  if((e.key==='ArrowDown'||e.key==='ArrowUp')&&items.length){
+    e.preventDefault();
+    activeIdx=(activeIdx+(e.key==='ArrowDown'?1:activeIdx<0?0:-1)+items.length)%items.length;
+    items.forEach((li,i)=>{li.classList.toggle('active',i===activeIdx);li.setAttribute('aria-selected',String(i===activeIdx));});
+    cityIn.setAttribute('aria-activedescendant',items[activeIdx].id);
+  }else if(e.key==='Escape'){
+    closeSuggest();
+  }else if(e.key==='Enter'){
+    if(items[activeIdx])items[activeIdx].click();else fetchAll();
+  }
+});
 
 /* ── Data fetchers ── */
 async function fetchOM(lat,lon){
-  const r=await fetch(`https://api.open-meteo.com/v1/forecast?latitude=${lat}&longitude=${lon}&hourly=temperature_2m,precipitation_probability&daily=temperature_2m_max,temperature_2m_min,weathercode&current_weather=true&temperature_unit=fahrenheit&forecast_days=7&timezone=auto`);
+  const r=await fetch(`https://api.open-meteo.com/v1/forecast?latitude=${lat}&longitude=${lon}&hourly=temperature_2m,precipitation_probability&daily=temperature_2m_max,temperature_2m_min,weathercode&current_weather=true&temperature_unit=fahrenheit&forecast_days=7&timezone=auto&timeformat=unixtime`);
   const d=await r.json();
   const wmo={0:'Clear',1:'Mainly clear',2:'Partly cloudy',3:'Overcast',45:'Foggy',51:'Light drizzle',61:'Light rain',71:'Light snow',80:'Showers',95:'Thunderstorm'};
-  const nowIdx=d.hourly.time.findIndex(t=>t>=new Date().toISOString().slice(0,13))||0;
   return{
     current:{temp:d.current_weather.temperature,condition:wmo[d.current_weather.weathercode]||'Clear'},
-    daily:d.daily.time.map((t,i)=>({date:t,hi:d.daily.temperature_2m_max[i],lo:d.daily.temperature_2m_min[i]})),
-    hourly:d.hourly.time.slice(nowIdx,nowIdx+168).map((t,i)=>({t,temp:d.hourly.temperature_2m[nowIdx+i],precip:(d.hourly.precipitation_probability[nowIdx+i]||0)/100}))
+    tz:d.timezone,
+    daily:d.daily.time.map((t,i)=>({date:localDate(t*1000,d.timezone),hi:d.daily.temperature_2m_max[i],lo:d.daily.temperature_2m_min[i]})),
+    hourly:fromNow(d.hourly.time.map((t,i)=>({ts:t*1000,temp:d.hourly.temperature_2m[i],precip:(d.hourly.precipitation_probability[i]||0)/100})))
   };
 }
 
 async function fetchGFS(lat,lon){
-  const r=await fetch(`https://api.open-meteo.com/v1/gfs?latitude=${lat}&longitude=${lon}&hourly=temperature_2m,precipitation_probability&daily=temperature_2m_max,temperature_2m_min,weather_code&current=temperature_2m,weather_code&temperature_unit=fahrenheit&forecast_days=7&timezone=auto`);
+  const r=await fetch(`https://api.open-meteo.com/v1/gfs?latitude=${lat}&longitude=${lon}&hourly=temperature_2m,precipitation_probability&daily=temperature_2m_max,temperature_2m_min,weather_code&current=temperature_2m,weather_code&temperature_unit=fahrenheit&forecast_days=7&timezone=auto&timeformat=unixtime`);
   const d=await r.json();
   if(d.error)return{error:d.reason||d.error};
   const wmo={0:'Clear',1:'Mainly clear',2:'Partly cloudy',3:'Overcast',45:'Foggy',51:'Light drizzle',61:'Light rain',71:'Light snow',80:'Showers',95:'Thunderstorm'};
-  const nowIdx=(d.hourly?.time||[]).findIndex(t=>t>=new Date().toISOString().slice(0,13));
-  const idx=nowIdx>=0?nowIdx:0;
-  const curTemp=d.current?.temperature_2m??d.hourly?.temperature_2m?.[idx];
   const curCode=d.current?.weather_code??0;
+  const hourly=fromNow((d.hourly?.time||[]).map((t,i)=>({ts:t*1000,temp:d.hourly.temperature_2m[i],precip:(d.hourly.precipitation_probability?.[i]||0)/100})));
   return{
-    current:{temp:curTemp,condition:wmo[curCode]||'Clear'},
-    daily:(d.daily?.time||[]).map((t,i)=>({date:t,hi:d.daily.temperature_2m_max[i],lo:d.daily.temperature_2m_min[i]})),
-    hourly:(d.hourly?.time||[]).slice(idx,idx+168).map((t,i)=>({t,temp:d.hourly.temperature_2m[idx+i],precip:(d.hourly.precipitation_probability?.[idx+i]||0)/100}))
+    current:{temp:d.current?.temperature_2m??hourly[0]?.temp,condition:wmo[curCode]||'Clear'},
+    daily:(d.daily?.time||[]).map((t,i)=>({date:localDate(t*1000,d.timezone),hi:d.daily.temperature_2m_max[i],lo:d.daily.temperature_2m_min[i]})),
+    hourly
   };
 }
 
 async function fetchHRRR(lat,lon){
-  const r=await fetch(`https://api.open-meteo.com/v1/gfs?latitude=${lat}&longitude=${lon}&hourly=temperature_2m,precipitation_probability,precipitation,wind_speed_10m,relative_humidity_2m&current=temperature_2m,weather_code,wind_speed_10m,relative_humidity_2m&temperature_unit=fahrenheit&wind_speed_unit=mph&forecast_days=2&timezone=auto&minutely_15=temperature_2m`);
+  const r=await fetch(`https://api.open-meteo.com/v1/gfs?latitude=${lat}&longitude=${lon}&hourly=temperature_2m,precipitation_probability,precipitation,wind_speed_10m,relative_humidity_2m&current=temperature_2m,weather_code,wind_speed_10m,relative_humidity_2m&temperature_unit=fahrenheit&wind_speed_unit=mph&forecast_days=2&timezone=auto&timeformat=unixtime&minutely_15=temperature_2m`);
   const d=await r.json();
   if(d.error)return{error:d.reason||d.error};
   const wmo={0:'Clear',1:'Mainly clear',2:'Partly cloudy',3:'Overcast',45:'Foggy',51:'Light drizzle',61:'Light rain',71:'Light snow',80:'Showers',95:'Thunderstorm'};
-  const nowIdx=(d.hourly?.time||[]).findIndex(t=>t>=new Date().toISOString().slice(0,13));
-  const idx=nowIdx>=0?nowIdx:0;
-  const curTemp=d.current?.temperature_2m??d.hourly?.temperature_2m?.[idx];
   const curCode=d.current?.weather_code??0;
   const curWind=d.current?.wind_speed_10m;
   const curHumidity=d.current?.relative_humidity_2m;
-  const dayMap={};
-  (d.hourly?.time||[]).forEach((t,i)=>{
-    const date=t.slice(0,10);
-    const temp=d.hourly.temperature_2m[i];
-    if(temp===null||temp===undefined)return;
-    if(!dayMap[date])dayMap[date]={date,hi:-999,lo:999};
-    if(temp>dayMap[date].hi)dayMap[date].hi=temp;
-    if(temp<dayMap[date].lo)dayMap[date].lo=temp;
-  });
+  const all=(d.hourly?.time||[]).map((t,i)=>({
+    ts:t*1000,
+    temp:d.hourly.temperature_2m[i],
+    precip:(d.hourly.precipitation_probability?.[i]||0)/100,
+    precipMm:d.hourly.precipitation?.[i]||0,
+    wind:d.hourly.wind_speed_10m?.[i]||0,
+    humidity:d.hourly.relative_humidity_2m?.[i]||0,
+  }));
+  const hourly=fromNow(all);
   return{
-    current:{temp:curTemp,condition:wmo[curCode]||'HRRR Model',wind:curWind,humidity:curHumidity},
-    daily:Object.values(dayMap).slice(0,2),
-    hourly:(d.hourly?.time||[]).slice(idx,idx+48).map((t,i)=>({
-      t,
-      temp:d.hourly.temperature_2m[idx+i],
-      precip:(d.hourly.precipitation_probability?.[idx+i]||0)/100,
-      precipMm:d.hourly.precipitation?.[idx+i]||0,
-      wind:d.hourly.wind_speed_10m?.[idx+i]||0,
-      humidity:d.hourly.relative_humidity_2m?.[idx+i]||0,
-    })),
+    current:{temp:d.current?.temperature_2m??hourly[0]?.temp,condition:wmo[curCode]||'HRRR Model',wind:curWind,humidity:curHumidity},
+    tz:d.timezone,
+    daily:dailyFromHourly(all,d.timezone),
+    hourly,
     fetchedAt:new Date()
   };
 }
@@ -394,12 +501,19 @@ async function fetchNWS(lat,lon){
   const[fd,hd]=await Promise.all([fr.json(),hr.json()]);
   const periods=fd.properties.periods;
   const hourly=hd.properties.periods.slice(0,168);
-  const daily=[];
-  for(let i=0;i<periods.length-1;i+=2)daily.push({date:periods[i].startTime.slice(0,10),hi:periods[i].temperature,lo:periods[i+1]?.temperature||periods[i].temperature});
+  // Periods alternate day/night, but the first one is a night after about 6 PM,
+  // so sort them by isDaytime rather than by position.
+  const days={};
+  periods.forEach(p=>{
+    const date=p.startTime.slice(0,10);
+    const d=days[date]||(days[date]={date,hi:null,lo:null});
+    if(p.isDaytime)d.hi=p.temperature;
+    else d.lo=d.lo===null?p.temperature:Math.min(d.lo,p.temperature);
+  });
   return{
     current:{temp:hourly[0].temperature,condition:hourly[0].shortForecast},
-    daily,
-    hourly:hourly.map(h=>({t:h.startTime,temp:h.temperature,precip:(h.probabilityOfPrecipitation?.value||0)/100}))
+    daily:Object.values(days),
+    hourly:hourly.map(h=>({ts:Date.parse(h.startTime),temp:h.temperature,precip:(h.probabilityOfPrecipitation?.value||0)/100}))
   };
 }
 
@@ -409,24 +523,26 @@ async function fetchVC(lat,lon,key){
   if(!r.ok)return{error:'Invalid key or limit reached'};
   const d=await r.json();
   const cur=d.currentConditions;
-  const allH=d.days.flatMap(day=>day.hours.map(h=>({t:`${day.datetime}T${h.datetime}`,temp:h.temp,precip:(h.precipprob||0)/100})));
-  return{current:{temp:cur.temp,condition:cur.conditions},daily:d.days.map(x=>({date:x.datetime,hi:x.tempmax,lo:x.tempmin})),hourly:allH.slice(0,168)};
+  // Visual Crossing returns whole days starting at midnight, including hours already past.
+  const hourly=fromNow(d.days.flatMap(day=>(day.hours||[]).map(h=>({ts:h.datetimeEpoch*1000,temp:h.temp,precip:(h.precipprob||0)/100}))));
+  return{current:{temp:cur?.temp??hourly[0]?.temp,condition:cur?.conditions},daily:d.days.map(x=>({date:x.datetime,hi:x.tempmax,lo:x.tempmin})),hourly};
 }
 
-async function fetchTIO(lat,lon,key){
+async function fetchTIO(lat,lon,key,tzReady){
   if(!key)return{error:'No API key'};
   const r=await fetch(`https://api.tomorrow.io/v4/weather/forecast?location=${lat},${lon}&apikey=${key}&units=imperial`);
   if(!r.ok)return{error:'Invalid key or limit reached'};
   const d=await r.json();
+  const tz=await tzReady;
   const conds={1000:'Clear',1100:'Mostly clear',1101:'Partly cloudy',1102:'Mostly cloudy',1001:'Cloudy',4000:'Drizzle',4001:'Rain',4200:'Light rain',5000:'Snow',8000:'Thunderstorm'};
   return{
     current:{temp:d.timelines.hourly[0].values.temperature,condition:conds[d.timelines.hourly[0].values.weatherCode]||'N/A'},
-    daily:d.timelines.daily.map(x=>({date:x.time.slice(0,10),hi:x.values.temperatureMax,lo:x.values.temperatureMin})),
-    hourly:d.timelines.hourly.slice(0,168).map(h=>({t:h.time,temp:h.values.temperature,precip:(h.values.precipitationProbability||0)/100}))
+    daily:d.timelines.daily.map(x=>({date:localDate(Date.parse(x.time),tz),hi:x.values.temperatureMax,lo:x.values.temperatureMin})),
+    hourly:d.timelines.hourly.slice(0,168).map(h=>({ts:Date.parse(h.time),temp:h.values.temperature,precip:(h.values.precipitationProbability||0)/100}))
   };
 }
 
-async function fetchWindy(lat,lon,key){
+async function fetchWindy(lat,lon,key,tzReady){
   if(!key)return{error:'No API key'};
   const body=JSON.stringify({lat,lon,model:'gfs',parameters:['temp'],levels:['surface'],key});
   const headers={'Content-Type':'application/json'};
@@ -455,26 +571,18 @@ async function fetchWindy(lat,lon,key){
     for(let s=0;s<steps;s++){
       const frac=s/steps;
       hourly.push({
-        t:new Date(t0+s*3600000).toISOString(),
+        ts:t0+s*3600000,
         temp:Math.round((temp0+(temp1-temp0)*frac)*10)/10,
         precip:0
       });
     }
   }
   // Add last point
-  hourly.push({t:new Date(raw[raw.length-1].ts).toISOString(),temp:raw[raw.length-1].temp,precip:0});
-  // Trim to start from current hour
-  const nowISO=new Date().toISOString().slice(0,13);
-  const startIdx=hourly.findIndex(h=>h.t.slice(0,13)>=nowISO);
-  const trimmed=startIdx>0?hourly.slice(startIdx):hourly;
-  const dayMap={};
-  trimmed.forEach(h=>{
-    const date=h.t.slice(0,10);
-    if(!dayMap[date])dayMap[date]={date,hi:-999,lo:999};
-    if(h.temp>dayMap[date].hi)dayMap[date].hi=h.temp;
-    if(h.temp<dayMap[date].lo)dayMap[date].lo=h.temp;
-  });
-  return{current:{temp:trimmed[0]?.temp??toF(temps[0]),condition:'GFS Model'},daily:Object.values(dayMap).slice(0,7),hourly:trimmed};
+  hourly.push({ts:raw[raw.length-1].ts,temp:raw[raw.length-1].temp,precip:0});
+  const trimmed=fromNow(hourly);
+  // Windy starts mid-day, so skip days it only partly covers: their high or low would be wrong.
+  const daily=dailyFromHourly(hourly,await tzReady).filter(d=>d.hours>=23).slice(0,7);
+  return{current:{temp:trimmed[0]?.temp??toF(temps[0]),condition:'GFS Model'},daily,hourly:trimmed};
 }
 
 /* ── HRRR Section ── */
@@ -519,8 +627,8 @@ function renderHrrrChart(){
   if(!hrrrData||hrrrData.error||!hrrrData.hourly?.length)return;
   const pts=hrrrData.hourly;
   const labels=pts.map(h=>{
-    const dt=new Date(h.t);
-    return dt.toLocaleTimeString('en-US',{hour:'numeric',hour12:true,weekday:'short'});
+    const dt=new Date(h.ts);
+    return dt.toLocaleTimeString('en-US',{timeZone:hrrrData.tz,hour:'numeric',hour12:true,weekday:'short'});
   });
   let datasets=[];
   if(hrrrChartType==='temp'){
@@ -566,10 +674,10 @@ async function fetchAll(){
   const city=document.getElementById('cityIn').value.trim();
   if(!city)return;
   const btn=document.getElementById('fetchBtn');
+  if(btn.disabled)return;
+  closeSuggest();setSearchMsg('');
   btn.disabled=true;btn.textContent='Loading…';
-  allData={};hrrrData=null;initCards();
-  document.getElementById('hrrrBox').style.display='none';
-  setStatus('Geocoding…');
+  setStatus('Finding location…');
   const vcKey=document.getElementById('vcKey').value.trim();
   const tioKey=document.getElementById('tioKey').value.trim();
   const windyKey=document.getElementById('windyKey').value.trim();
@@ -577,17 +685,20 @@ async function fetchAll(){
   try{
     coords=await geocode(city);
   }catch(e){
-    setStatus('City not found: '+e.message);
+    setSearchMsg(e.message);setStatus('');
     btn.disabled=false;btn.textContent='Get Forecast';
     return;
   }
   const{lat,lon,name}=coords;
+  allData={};hrrrData=null;initCards();renderChart();renderTable();
+  document.getElementById('hrrrBox').style.display='none';
   updateMap(lat,lon,name);
   setStatus('Fetching from all sources…');
   const total=7;
   let loaded=0;
   const tick=()=>{loaded++;setProgress(loaded+'/'+total+' sources loaded');};
-  const run=(id,fn)=>fn.then(d=>{
+  const run=(id,fn)=>fn.then(async d=>{
+    await tzReady;
     allData[id]=d;updateCard(id,d);renderChart();renderTable();tick();
   }).catch(e=>{
     allData[id]={error:e.message};updateCard(id,allData[id]);tick();
@@ -597,13 +708,16 @@ async function fetchAll(){
   }).catch(e=>{
     hrrrData={error:e.message};renderHRRR();tick();
   });
+  const om=fetchOM(lat,lon);
+  // Labels and dates need the place's time zone. If Open-Meteo is down or slow, use this device's zone.
+  const tzReady=Promise.race([om.then(d=>d.tz).catch(()=>undefined),new Promise(res=>setTimeout(res,5000))]).then(tz=>locTz=tz);
   await Promise.allSettled([
-    run('om',fetchOM(lat,lon)),
+    run('om',om),
     run('gfs',fetchGFS(lat,lon)),
     run('nws',fetchNWS(lat,lon)),
     run('vc',fetchVC(lat,lon,vcKey)),
-    run('tio',fetchTIO(lat,lon,tioKey)),
-    run('windy',fetchWindy(lat,lon,windyKey)),
+    run('tio',fetchTIO(lat,lon,tioKey,tzReady)),
+    run('windy',fetchWindy(lat,lon,windyKey,tzReady)),
     runHRRR,
   ]);
   setStatus('Updated '+new Date().toLocaleTimeString()+' · '+name);
@@ -618,25 +732,25 @@ function setHorizon(h,el){horizon=h;document.querySelectorAll('#horizonTabs .tab
 function renderChart(){
   const datasets=[];
   const activeSources=SOURCES.filter(s=>enabled.has(s.id)&&allData[s.id]&&!allData[s.id].error);
-  activeSources.forEach(s=>{
-    const d=allData[s.id];
-    const pts=(d.hourly||[]).slice(0,horizon);if(!pts.length)return;
-    datasets.push({label:s.label,data:pts.map(p=>chartType==='temp'?Math.round(p.temp*10)/10:Math.round((p.precip||0)*100)),borderColor:s.color,backgroundColor:s.color+'33',borderWidth:2,pointRadius:pts.length>48?0:2,tension:0.3,fill:chartType==='precip'});
+  // One slot per hour from now on; each source is placed by its own timestamps.
+  const start=hourKey(Date.now());
+  const byHour=activeSources.map(s=>new Map((allData[s.id].hourly||[]).map(h=>[hourKey(h.ts),h])));
+  const last=Math.min(start+horizon-1,Math.max(start-1,...byHour.flatMap(m=>[...m.keys()])));
+  const hours=[];for(let k=start;k<=last;k++)hours.push(k);
+  activeSources.forEach((s,i)=>{
+    const data=hours.map(k=>{
+      const p=byHour[i].get(k);
+      if(!p||p.temp===null||p.temp===undefined)return null;
+      return chartType==='temp'?Math.round(p.temp*10)/10:Math.round((p.precip||0)*100);
+    });
+    datasets.push({label:s.label,data,borderColor:s.color,backgroundColor:s.color+'33',borderWidth:2,pointRadius:hours.length>48?0:2,tension:0.3,fill:chartType==='precip'});
   });
-  // Average line for temperature
+  // Average line for temperature, wherever at least two sources have that hour
   if(chartType==='temp'&&activeSources.length>=2){
-    const maxLen=Math.min(horizon,...activeSources.map(s=>(allData[s.id].hourly||[]).length));
-    const avgData=[];
-    for(let i=0;i<maxLen;i++){
-      let sum=0,count=0;
-      activeSources.forEach(s=>{
-        const h=allData[s.id].hourly;
-        if(h&&h[i]&&h[i].temp!==undefined&&h[i].temp!==null){
-          sum+=h[i].temp;count++;
-        }
-      });
-      avgData.push(count?Math.round(sum/count*10)/10:null);
-    }
+    const avgData=hours.map(k=>{
+      const t=byHour.map(m=>m.get(k)?.temp).filter(v=>v!==null&&v!==undefined);
+      return t.length>=2?Math.round(t.reduce((a,b)=>a+b,0)/t.length*10)/10:null;
+    });
     datasets.push({
       label:'Average',data:avgData,
       borderColor:'#ffffff',backgroundColor:'transparent',
@@ -644,8 +758,7 @@ function renderChart(){
       borderDash:[6,3],fill:false
     });
   }
-  const first=activeSources[0];
-  const labels=first?(allData[first.id].hourly||[]).slice(0,horizon).map(h=>{const dt=new Date(h.t);return horizon>48?dt.toLocaleDateString('en-US',{month:'short',day:'numeric'}):dt.toLocaleTimeString('en-US',{hour:'numeric',hour12:true});}):[];
+  const labels=hours.map(k=>{const dt=new Date(k*HOUR);return horizon>48?dt.toLocaleDateString('en-US',{timeZone:locTz,month:'short',day:'numeric'}):dt.toLocaleTimeString('en-US',{timeZone:locTz,hour:'numeric',hour12:true});});
   const ctx=document.getElementById('mainChart');
   if(chartInst)chartInst.destroy();
   chartInst=new Chart(ctx,{type:'line',data:{labels,datasets},options:{responsive:true,maintainAspectRatio:false,plugins:{legend:{display:false},tooltip:{mode:'index',intersect:false,callbacks:{label:c=>`${c.dataset.label}: ${c.parsed.y}${chartType==='temp'?'°F':'%'}`}}},scales:{x:{ticks:{color:'#4b5563',font:{size:11},maxTicksLimit:12},grid:{color:'#1e2133'}},y:{ticks:{color:'#4b5563',font:{size:11},callback:v=>v+(chartType==='temp'?'°':'%')},grid:{color:'#1e2133'}}},interaction:{mode:'index',intersect:false}}});
@@ -656,7 +769,8 @@ function renderTable(){
   const srcs=SOURCES.filter(s=>enabled.has(s.id)&&allData[s.id]&&!allData[s.id].error&&allData[s.id].daily&&allData[s.id].daily.length);
   if(!srcs.length){document.getElementById('tableBox').style.display='none';return;}
   const dateSet=new Set();srcs.forEach(s=>(allData[s.id].daily||[]).forEach(d=>dateSet.add(d.date)));
-  const dates=[...dateSet].sort().slice(0,7);
+  const today=localDate(Date.now(),locTz);
+  const dates=[...dateSet].filter(d=>d>=today).sort().slice(0,7);
   let html=`<table><thead><tr><th class="day-col">Day</th>`;
   srcs.forEach(s=>html+=`<th><span class="pip" style="background:${s.color};display:inline-block;margin-right:4px;vertical-align:middle"></span><span style="color:${s.color}">${s.label}</span><br><span style="color:#374151;font-size:.65rem">Hi / Lo</span></th>`);
   html+=`<th><span style="color:#fff">Avg</span><br><span style="color:#374151;font-size:.65rem">Hi / Lo</span></th>`;
@@ -664,22 +778,11 @@ function renderTable(){
   dates.forEach(date=>{
     const dt=new Date(date+'T12:00:00');
     html+=`<tr><td class="day-cell"><strong>${dt.toLocaleDateString('en-US',{weekday:'short'})}</strong><br><span style="font-size:.7rem;color:#4b5563">${dt.toLocaleDateString('en-US',{month:'short',day:'numeric'})}</span></td>`;
-    let hiSum=0,loSum=0,count=0;
-    srcs.forEach(s=>{const d=(allData[s.id].daily||[]).find(x=>x.date===date);
-      if(d){
-        const hi=Math.round(d.hi??d.tempMax??0);
-        const lo=Math.round(d.lo??d.tempMin??0);
-        hiSum+=hi;loSum+=lo;count++;
-        html+=`<td><span class="hi">${hi}°</span> <span style="color:#374151">/</span> <span class="lo">${lo}°</span></td>`;
-      }else{
-        html+=`<td style="color:#2d3148">—</td>`;
-      }
-    });
-    if(count){
-      html+=`<td style="font-weight:600"><span class="hi">${Math.round(hiSum/count)}°</span> <span style="color:#374151">/</span> <span class="lo">${Math.round(loSum/count)}°</span></td>`;
-    }else{
-      html+=`<td style="color:#2d3148">—</td>`;
-    }
+    const cell=(hi,lo,style='')=>`<td${style}><span class="hi">${hi==null?'—':Math.round(hi)+'°'}</span> <span style="color:#374151">/</span> <span class="lo">${lo==null?'—':Math.round(lo)+'°'}</span></td>`;
+    const avg=v=>{const n=v.filter(x=>x!=null);return n.length?n.reduce((a,b)=>a+b,0)/n.length:null;};
+    const row=srcs.map(s=>allData[s.id].daily.find(x=>x.date===date));
+    row.forEach(d=>{html+=d?cell(d.hi,d.lo):`<td style="color:#2d3148">—</td>`;});
+    html+=cell(avg(row.map(d=>d?.hi)),avg(row.map(d=>d?.lo)),' style="font-weight:600"');
     html+=`</tr>`;
   });
   html+=`</tbody></table>`;
@@ -690,7 +793,6 @@ function renderTable(){
 initToggles();
 initCards();
 loadPrefs();
-document.getElementById('cityIn').addEventListener('keydown',e=>{if(e.key==='Enter')fetchAll();});
 </script>
 </body>
 </html>
